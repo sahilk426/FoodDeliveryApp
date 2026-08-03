@@ -1,0 +1,2 @@
+demo:
+  shared: "This text can be accessed by any microservices"

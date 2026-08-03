@@ -1,0 +1,63 @@
+What an API Gateway is
+
+Picture your finished system: ten separate services, each running on its own port (auth on one, orders on another, restaurants on another…). Now picture a phone app or website trying to use it. Should the app need to know ten different addresses and ports? And should each of those ten services separately worry about "is this user logged in?", "is someone spamming me?", "which websites am I allowed to talk to?" That'd be chaos and ten copies of the same security code.
+
+The API Gateway fixes both. It's one single front door that sits in front of everything. The outside world only ever talks to the gateway (at one address, port 8080). The gateway looks at the incoming web address and forwards the request to the right service behind it. Nothing outside is allowed to talk to a service directly — everything goes through the gateway.
+
+                        ┌─────────────────────────┐
+  phone / website ────▶ │      API GATEWAY :8080  │
+   (knows ONE address)  │  routing · JWT check ·  │
+                        │  rate-limit · CORS      │
+                        └───────────┬─────────────┘
+                    forwards to the right service (found via Eureka)
+             ┌──────────────┬───────┴───────┬──────────────┐
+             ▼              ▼               ▼              ▼
+        auth-service  restaurant-service  order-service  ...
+
+
+in application.yml in api-gateway-service
+
+spring:
+  application:
+    name:api-gateway
+  config:
+    import:"optional:configserver:https://localhost:8888
+  cloud:
+    gateway:
+      routes:
+        # Route 1 — the temporary test target (hello-service) for Days 7–8
+        - id: hello-route
+          uri: lb://hello-service
+          predicates:
+            - Path=/hello/**
+          filters:
+            - StripPrefix=1
+
+server:
+  port:8080
+  
+eureka:
+  client:
+    service-url:
+      defaultZone: http://localhost:8761/eureka
+
+
+
+Let me translate every piece, because this syntax is dense the first time:
+
+routes — a list of rules. Each dash (-) is one rule.
+id — just a name for the rule, anything you like.
+uri: lb://hello-service — where to send it. lb:// = "look this name up in Eureka and load-balance to it." So it means "forward to whatever hello-service is registered as."
+predicates: - Path=/hello/** — the condition. "If the incoming path starts with /hello/, this rule matches." The ** means "and anything after."
+filters: - StripPrefix=1 — a tweak applied before forwarding. StripPrefix=1 chops off the first path segment. So an incoming /hello/greeting becomes /greeting when it reaches hello-service. (You need this only if the service doesn't expect the /hello part in its own paths — which hello-service doesn't. Route 2 has no StripPrefix because restaurant-service will expect the full /api/restaurants/... path.)
+
+So Route 1 says: "a request to :8080/hello/... → strip /hello → forward to hello-service." Route 2 (dormant until Day 15) says: "a request to :8080/api/restaurants/... → forward as-is to restaurant-service."
+
+
+
+
+config server — mvn -pl infra-config-service spring-boot:run
+discovery — mvn -pl infra-discovery-service spring-boot:run
+hello-service — mvn -pl hello-service spring-boot:run
+gateway — mvn -pl infra-api-gateway spring-boot:run
+  

@@ -1,0 +1,105 @@
+Spring Security
+
+1.Dependencies
+auth-service saves its data in a database called authdb. Remember on Day 3 the plan was for Postgres to create one database per service (authdb, restaurantdb, …). Since you're running Postgres natively (not Docker), make sure the authdb database actually exists before you start, or the service can't connect.
+
+Quick way using the pgAdmin tool that came with Postgres: open pgAdmin → connect → right-click Databases → Create → Database → name it authdb → Save. (Or one command in the psql terminal: CREATE DATABASE authdb;.) Do the same later for the other services when you reach them.
+
+Day 9 — step by step
+Step 1 — Add the dependencies
+
+auth-service needs the "common" set every real service uses, plus two security ones. Open auth-service/pom.xml and add these inside <dependencies>:
+
+The common set (you'll add this same block to every future service):
+
+xml
+<dependency>
+  <groupId>org.springframework.boot</groupId>
+  <artifactId>spring-boot-starter-web</artifactId>
+</dependency>
+<dependency>
+  <groupId>org.springframework.boot</groupId>
+  <artifactId>spring-boot-starter-data-jpa</artifactId>
+</dependency>
+<dependency>
+  <groupId>org.springframework.boot</groupId>
+  <artifactId>spring-boot-starter-validation</artifactId>
+</dependency>
+<dependency>
+  <groupId>org.springframework.boot</groupId>
+  <artifactId>spring-boot-starter-actuator</artifactId>
+</dependency>
+<dependency>
+  <groupId>org.springframework.cloud</groupId>
+  <artifactId>spring-cloud-starter-netflix-eureka-client</artifactId>
+</dependency>
+<dependency>
+  <groupId>org.springframework.cloud</groupId>
+  <artifactId>spring-cloud-starter-config</artifactId>
+</dependency>
+<dependency>
+  <groupId>org.postgresql</groupId>
+  <artifactId>postgresql</artifactId>
+  <scope>runtime</scope>
+</dependency>
+<dependency>
+  <groupId>org.flywaydb</groupId>
+  <artifactId>flyway-core</artifactId>
+</dependency>
+<dependency>
+  <groupId>org.projectlombok</groupId>
+  <artifactId>lombok</artifactId>
+</dependency>
+
+Then the two auth-only ones:
+
+xml
+<dependency>
+  <groupId>org.springframework.boot</groupId>
+  <artifactId>spring-boot-starter-security</artifactId>
+</dependency>
+<dependency>
+  <groupId>io.jsonwebtoken</groupId>
+  <artifactId>jjwt-api</artifactId>
+  <version>0.11.5</version>
+</dependency>
+
+Very short on what these do: data-jpa = talk to the database; postgresql = the Postgres driver; flyway-core = build the tables; validation = check inputs later; lombok = saves you typing boilerplate; security / jjwt = for login and tokens (used Days 10–11, added now). Reload Maven after saving.
+
+(Note: we're only using jjwt-api today because we don't sign tokens yet. Days 10–11 add its two partner pieces. If you'd rather add all three now to avoid coming back, that's fine too.)
+
+Step 2 — Point auth-service at the config server, and set the database
+
+auth-service pulls settings from your config server, like the others. Create auth-service/src/main/resources/application.yml:
+
+yaml
+spring:
+  application:
+    name: auth-service
+  config:
+    import: "optional:configserver:http://localhost:8888"
+
+Then put the database settings centrally, in a new file config-repo/auth-service.yml:
+
+yaml
+server:
+  port: 0        # any free port; the gateway/Eureka find it by name
+
+eureka:
+  client:
+    service-url:
+      defaultZone: http://localhost:8761/eureka
+
+spring:
+  datasource:
+    url: jdbc:postgresql://localhost:5432/authdb
+    username: postgres
+    password: YOUR_POSTGRES_PASSWORD    # the one you set when installing Postgres
+  jpa:
+    hibernate:
+      ddl-auto: validate
+
+Two lines to understand:
+
+datasource.url — the address of the database: Postgres, on port 5432, database authdb. Fill in the username/password you chose when you installed Postgres.
+ddl-auto: validate — this is important. It tells the app: "do not create or change tables yourself — just check that the tables Flyway made match what I expect." We never let the app invent tables; Flyway is in charge. validate = "check only." (If this said create, the app would meddle with tables, which the project forbids.)

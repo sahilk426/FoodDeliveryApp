@@ -1,0 +1,151 @@
+Part 1 — Build the Eureka server (infra-discovery-service)
+Step 1 — Add the two dependencies
+
+Open infra-discovery-service/pom.xml. Inside the <dependencies> section, add:
+
+xml
+<dependency>
+  <groupId>org.springframework.cloud</groupId>
+  <artifactId>spring-cloud-starter-netflix-eureka-server</artifactId>
+</dependency>
+<dependency>
+  <groupId>org.springframework.boot</groupId>
+  <artifactId>spring-boot-starter-actuator</artifactId>
+</dependency>
+
+(No version numbers — the parent pom.xml from Day 2 handles that.) After saving, IntelliJ may show a little "reload Maven" icon — click it so it downloads the new pieces.
+
+Step 2 — Create the main class
+
+Every Spring app needs one entry-point class. In infra-discovery-service, navigate to src/main/java/com/fdp/discovery/ (create the folders if they're not there) and make a file DiscoveryServiceApplication.java:
+
+java
+package com.fdp.discovery;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.cloud.netflix.eureka.server.EnableEurekaServer;
+
+@SpringBootApplication
+@EnableEurekaServer          // ← this one line turns the app into a Eureka server
+public class DiscoveryServiceApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(DiscoveryServiceApplication.class, args);
+    }
+}
+
+@EnableEurekaServer is the magic — same idea as @EnableConfigServer yesterday. One label, and the app becomes a phonebook.
+
+Step 3 — Give it its settings
+
+Create infra-discovery-service/src/main/resources/application.yml:
+
+yaml
+server:
+  port: 8761                       # Eureka always runs here
+
+spring:
+  application:
+    name: discovery-service
+
+eureka:
+  client:
+    register-with-eureka: false    # don't list MYSELF in my own phonebook
+    fetch-registry: false          # I don't need to look others up
+    service-url:
+      defaultZone: http://localhost:8761/eureka
+
+Why those two false lines? A Eureka server is itself technically a Eureka client too, so by default it tries to register in its own phonebook — which is silly (like writing your own number in a phonebook you're holding). Those two lines say "you're the phonebook, don't do that." Nearly everyone forgets these and sees confusing errors, so you're ahead by having them.
+
+Step 4 — Run it and look at the dashboard
+
+Start it (from the project root in a terminal):
+
+bash
+mvn -pl infra-discovery-service spring-boot:run
+
+Wait for the logs to settle, then open a browser to http://localhost:8761. You'll see the Eureka dashboard — a web page with a section called "Instances currently registered with Eureka." Right now it'll be empty (no services listed yet). That's correct — nobody has registered. Leave this app running.
+
+✅ Checkpoint: the dashboard loads at :8761. If it does, the phonebook is alive.
+
+Part 2 — Make hello-service register itself
+
+Now the second app. This is where you actually see the phonebook do its job.
+
+Step 5 — Add the client dependencies to hello-service
+
+Open hello-service/pom.xml (a different file!). Add these:
+
+xml
+<dependency>
+  <groupId>org.springframework.cloud</groupId>
+  <artifactId>spring-cloud-starter-netflix-eureka-client</artifactId>
+</dependency>
+<dependency>
+  <groupId>org.springframework.cloud</groupId>
+  <artifactId>spring-cloud-starter-config</artifactId>
+</dependency>
+
+Notice: -client here, not -server. hello-service uses the phonebook, it isn't one. The config one lets it pull settings from your Day 5 config server. Reload Maven again.
+
+Step 6 — Point hello-service at the config server
+
+hello-service needs to know where to fetch its config on startup. Create (or edit) hello-service/src/main/resources/application.yml:
+
+yaml
+spring:
+  application:
+    name: hello-service
+  config:
+    import: "optional:configserver:http://localhost:8888"
+
+That config.import line means "on boot, go ask the config server at :8888 for my settings." (This works cleanly because you turned off the config server's login last step — otherwise you'd need a username/password here.)
+
+Step 7 — Tell hello-service where Eureka is
+
+Add its Eureka address. You can put this in the same application.yml you just edited, or — better and more in the spirit of the project — put it in the config server's file so it's centrally managed. Let's do the central way: open config-repo/hello-service.yml (from Day 5) and add:
+
+yaml
+eureka:
+  client:
+    service-url:
+      defaultZone: http://localhost:8761/eureka
+
+This says "the phonebook is at :8761 — go list yourself there." Because hello-service now fetches this file from the config server, it picks this up automatically.
+
+(If the central way feels like too much right now, just paste those same eureka: lines into hello-service/src/main/resources/application.yml instead. Same result; less moving parts. You can move it to the config server later.)
+
+Step 8 — Start everything in order
+
+Order matters. Config first (others depend on it), then discovery, then hello. You should have three terminals:
+
+Terminal 1 — config server (from Day 5): mvn -pl infra-config-service spring-boot:run
+Terminal 2 — discovery (from Step 4): mvn -pl infra-discovery-service spring-boot:run
+Terminal 3 — hello-service: mvn -pl hello-service spring-boot:run
+
+Start them top to bottom, waiting for each to finish booting before the next. (If config and discovery are already running from earlier, just start hello-service.)
+
+Step 9 — See it registered 🎉
+
+Go back to http://localhost:8761 and refresh. Under "Instances currently registered with Eureka" you should now see HELLO-SERVICE listed, with status UP.
+
+That's Day 6 done. hello-service announced itself, Eureka wrote it in the phonebook, and you can see it. Registration can take ~10–30 seconds after hello-service boots, so if it's not there instantly, wait and refresh again.
+
+✅ Final checkpoint: HELLO-SERVICE shows as UP on the dashboard.
+
+Commit it: feat(discovery): eureka server + hello-service registered
+
+If something goes wrong
+
+A few beginner-common ones, quick to check:
+
+Dashboard won't load at :8761 → the discovery app didn't start, or port 8761 is taken. Check Terminal 2's logs for a red error at the bottom.
+HELLO-SERVICE never appears → 90% of the time it's the Eureka URL. Make sure hello-service can see http://localhost:8761/eureka (Step 7), and that all three apps are actually running.
+hello-service fails to start, mentions config → the config server (Terminal 1) isn't up, or the config.import line is off. The optional: prefix I gave you softens this — it'll still boot even if config is briefly unreachable.
+Read the error bottom-up → in Java stack traces, the last Caused by: line is the real problem. That habit will serve you all project long.
+
+
+
+.\mvnw.cmd -pl infra-discovery-service spring-boot:run
+.\mvnw.cmd -pl infra-config-service spring-boot:run
+.\mvnw.cmd -pl hello-service spring-boot:run
