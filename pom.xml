@@ -16,5 +16,10 @@
 		<module>restaurant-service</module>
 		<module>order-service</module>
 		<module>delivery-service</module>
+		<module>infra-config-service</module>
+		<module>infra-discovery-service</module>
+		<module>infra-api-gateway</module>
+		<module>hello-service</module>
+
 	</modules>
 </project>

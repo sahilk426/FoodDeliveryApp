@@ -11,8 +11,17 @@
         </processorPath>
         <module name="delivery-service" />
         <module name="auth-service" />
+        <module name="infra-config-service" />
         <module name="order-service" />
         <module name="restaurant-service" />
+        <module name="hello-service" />
+      </profile>
+      <profile name="Maven default annotation processors profile" enabled="true">
+        <sourceOutputDir name="target/generated-sources/annotations" />
+        <sourceTestOutputDir name="target/generated-test-sources/test-annotations" />
+        <outputRelativeToContentRoot value="true" />
+        <module name="infra-discovery-service" />
+        <module name="infra-api-gateway" />
       </profile>
     </annotationProcessing>
   </component>
@@ -20,6 +29,10 @@
     <option name="ADDITIONAL_OPTIONS_OVERRIDE">
       <module name="auth-service" options="-parameters" />
       <module name="delivery-service" options="-parameters" />
+      <module name="hello-service" options="-parameters" />
+      <module name="infra-api-gateway" options="-parameters" />
+      <module name="infra-config-service" options="-parameters" />
+      <module name="infra-discovery-service" options="-parameters" />
       <module name="order-service" options="-parameters" />
       <module name="restaurant-service" options="-parameters" />
     </option>

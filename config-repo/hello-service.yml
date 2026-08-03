@@ -1,0 +1,5 @@
+hello:
+  message: "Hello from the config server"
+
+server:
+  port: 0        # 0 = pick any free port automatically

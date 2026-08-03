@@ -1,0 +1,235 @@
+The three things, in plain English
+1. CORS — "which websites are allowed to call me"
+
+Browsers have a built-in safety rule: a web page loaded from one address (say myfoodapp.com) is not allowed to make requests to a different address (like your gateway at localhost:8080) unless that server explicitly says "yes, I allow it." This rule is called the same-origin policy, and the "different address" situation is called cross-origin.
+
+Without permission, the browser silently blocks the call and your frontend developer sees a scary red "CORS error." CORS (Cross-Origin Resource Sharing) is simply the server's way of announcing "these outside websites are allowed to talk to me." You configure it once at the gateway, and now your future web/mobile frontend can actually reach your API.
+
+You won't see this working from curl (curl isn't a browser, so it ignores the rule) — it matters the moment a real webpage calls your API. You're setting it up now so it's ready.
+
+2. Rate limiter — "don't let anyone spam me"
+
+Imagine someone (or a buggy script) hammers your API with 10,000 requests a second. That could overwhelm your services. A rate limiter caps how many requests a given user can make in a window of time. Go over the limit, and the gateway politely rejects further requests with a special status code: 429 Too Many Requests.
+
+Here's the interesting part — this is where Redis (your Memurai!) finally gets used. To count requests, the gateway needs somewhere to store the running tally ("this user has made 7 requests in the last second"). It stores those counters in Redis. So today your Memurai install earns its keep. Two settings control it:
+
+replenishRate — how many requests per second you allow on average (say, 5).
+burstCapacity — the maximum short burst you tolerate (say, 10) before it starts saying 429.
+
+3. Correlation id — "a tracking number for each request"
+
+When one request enters your system, it can bounce through several services (gateway → order → payment → …). If something breaks, how do you find all the log lines for that one request across all those services? You give each incoming request a unique tracking number — a random id called a correlation id — the moment it hits the gateway, and attach it as a header that travels along with the request everywhere it goes.
+
+Then in logs you can search that one id and see the request's whole journey. It's the foundation for the "distributed tracing" you'll do properly in Week 8; today you're just planting the seed — generate the id and log it.
+
+(A "header" is just an extra label attached to a web request — invisible metadata like "Content-Type" or, here, "X-Correlation-Id". Requests carry these alongside the actual data.)
+
+Before we start — one Redis thing to check
+
+The rate limiter needs to reach Redis. You installed Memurai, which is Redis-compatible and listens on the normal Redis port 6379 — so this will work. Just make sure Memurai is actually running (it usually installs as a Windows service that starts automatically; you can check in Windows "Services" that "Memurai" is running). Everything below assumes Redis/Memurai is up at localhost:6379.
+
+
+______________________________________________________________________________________________________________________________________Day8________________________________________________________________________________________________________________________________
+_____________________________________________________________________________________________________________________________________
+
+
+
+
+Day 8 — step by step
+Step 1 — Add the reactive Redis dependency to the gateway
+
+The gateway needs to talk to Redis, and because the gateway is reactive (remember, non-blocking — Day 7), it needs the reactive Redis library specifically. Open infra-api-gateway/pom.xml and add:
+
+xml
+<dependency>
+  <groupId>org.springframework.boot</groupId>
+  <artifactId>spring-boot-starter-data-redis-reactive</artifactId>
+</dependency>
+
+Note the -reactive at the end — that's the right one for the gateway. Reload Maven after saving.
+
+Step 2 — Create the correlation-id filter
+
+This is the one bit of actual Java today. A filter in the gateway is a small piece of code that runs on every request as it passes through — perfect for "give every request a tracking number." Create a file CorrelationIdFilter.java in infra-api-gateway/src/main/java/com/fdp/gateway/:
+
+java
+package com.fdp.gateway;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.cloud.gateway.filter.GlobalFilter;
+import org.springframework.core.annotation.Order;
+import org.springframework.http.server.reactive.ServerHttpRequest;
+import org.springframework.stereotype.Component;
+import org.springframework.web.server.ServerWebExchange;
+import reactor.core.publisher.Mono;
+
+import java.util.UUID;
+
+@Component               // tells Spring "load this automatically"
+@Order(-1)               // run this filter early, before others
+public class CorrelationIdFilter implements GlobalFilter {
+
+    private static final Logger log = LoggerFactory.getLogger(CorrelationIdFilter.class);
+    private static final String HEADER = "X-Correlation-Id";
+
+    @Override
+    public Mono<Void> filter(ServerWebExchange exchange, org.springframework.cloud.gateway.filter.GatewayFilterChain chain) {
+        // 1. Look for an existing correlation id on the incoming request
+        String correlationId = exchange.getRequest().getHeaders().getFirst(HEADER);
+
+        // 2. If there isn't one, make a fresh random id
+        if (correlationId == null || correlationId.isBlank()) {
+            correlationId = UUID.randomUUID().toString();
+        }
+
+        // 3. Attach it to the request so it travels downstream to the services
+        final String id = correlationId;
+        ServerHttpRequest mutated = exchange.getRequest().mutate()
+                .header(HEADER, id)
+                .build();
+
+        // 4. Log what came in, with its id
+        log.info("Incoming request: {} {}  [correlationId={}]",
+                exchange.getRequest().getMethod(),
+                exchange.getRequest().getURI().getPath(),
+                id);
+
+        // 5. Let the request continue on its way
+        return chain.filter(exchange.mutate().request(mutated).build());
+    }
+}
+
+Don't worry about memorizing the reactive syntax (the Mono, mutate() stuff) — that's just how the reactive gateway is written. The logic is the five numbered comments: look for an id, make one if missing, attach it, log it, continue. @Component is the label that tells Spring to actually use this class (same idea as the annotations you've already met).
+
+Step 3 — Add the rate limiter's key resolver
+
+The rate limiter needs to know who to count requests for — per user? per IP address? That "who" is decided by a small bean called a KeyResolver. For now we'll rate-limit by the caller's IP address (simplest, since login isn't wired up until Day 13). Create RateLimiterConfig.java in the same gateway folder:
+
+java
+package com.fdp.gateway;
+
+import org.springframework.cloud.gateway.filter.ratelimit.KeyResolver;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import reactor.core.publisher.Mono;
+
+import java.net.InetSocketAddress;
+
+@Configuration
+public class RateLimiterConfig {
+
+    @Bean
+    public KeyResolver ipKeyResolver() {
+        // count requests per client IP address
+        return exchange -> {
+            InetSocketAddress addr = exchange.getRequest().getRemoteAddress();
+            String ip = (addr != null) ? addr.getAddress().getHostAddress() : "unknown";
+            return Mono.just(ip);
+        };
+    }
+}
+
+A bean is just "an object Spring creates and manages for you." This one hands the rate limiter a key (the IP) so it knows whose counter to check. (Later, on Day 13, you'd swap this to key by logged-in user id instead — but IP is right for today.)
+
+Step 4 — Wire up CORS and the rate limiter in config
+
+Now the settings. Open your config-repo/api-gateway.yml from Day 7 and expand it. Here's the full file with the new bits added (your existing route stays):
+
+yaml
+server:
+  port: 8080
+
+eureka:
+  client:
+    service-url:
+      defaultZone: http://localhost:8761/eureka
+
+spring:
+  # --- NEW: tell the gateway where Redis (Memurai) is ---
+  data:
+    redis:
+      host: localhost
+      port: 6379
+
+  cloud:
+    gateway:
+      # --- NEW: CORS — which outside websites may call us ---
+      globalcors:
+        cors-configurations:
+          '[/**]':
+            allowed-origins:
+              - "http://localhost:3000"     # a typical frontend dev address
+            allowed-methods:
+              - GET
+              - POST
+              - PUT
+              - PATCH
+              - DELETE
+            allowed-headers: "*"
+            allow-credentials: true
+
+      routes:
+        - id: hello-route
+          uri: lb://hello-service
+          predicates:
+            - Path=/hello/**
+          filters:
+            - StripPrefix=1
+            # --- NEW: apply the rate limiter to this route ---
+            - name: RequestRateLimiter
+              args:
+                key-resolver: "#{@ipKeyResolver}"
+                redis-rate-limiter.replenishRate: 5
+                redis-rate-limiter.burstCapacity: 10
+
+Let me decode the three new sections:
+
+spring.data.redis — points the gateway at your Memurai on localhost:6379. Without this the rate limiter has nowhere to store its counters and won't start.
+globalcors — the CORS permission list. '[/**]' means "for all paths," allowed-origins lists which websites may call you (here a common frontend dev address localhost:3000), and the rest allow the usual HTTP methods and headers. Adjust the origin later to your real frontend.
+The RequestRateLimiter filter — added to the hello-route. key-resolver: "#{@ipKeyResolver}" tells it to use the bean you made in Step 3 (that #{@...} syntax means "the bean named ipKeyResolver"). Then the two numbers: average 5/sec, burst up to 10.
+Step 5 — Restart the gateway (and make sure infra is up)
+
+Stop and restart the gateway so it picks up the new dependency and config. Have running, in order:
+
+config server (:8888)
+discovery (:8761)
+hello-service
+gateway (:8080) — restart this one
+
+And confirm Memurai is running (Services panel, or it's been up since you installed it).
+
+Step 6 — Test the rate limiter 🎉
+
+The rate limiter is the one you can actually see working. Fire a bunch of requests quickly. On Windows PowerShell:
+
+powershell
+for ($i=1; $i -le 20; $i++) { curl.exe -s -o NUL -w "%{http_code}`n" http://localhost:8080/hello/ }
+
+Or if you have Git Bash / a bash shell:
+
+bash
+for i in $(seq 1 20); do curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/hello/; done
+
+You'll see a column of status codes. The first several will be 200 (success), then once you exceed the burst you'll start seeing 429 — that's "Too Many Requests," the rate limiter kicking in. Seeing 429 appear = it works. 🎉
+
+Step 7 — Check the correlation id in the logs
+
+Look at the gateway's terminal window (the one running on :8080). For each request you sent, you should see a log line like:
+
+Incoming request: GET /hello/  [correlationId=3f9a1c2e-....]
+
+Each request gets its own unique id. That's your correlation id working — every request now carries a tracking number. ✅
+
+Done
+
+If you saw 429s appear under rapid fire and correlation ids in the gateway logs, Day 8 is complete. CORS you've configured but will only witness once a browser frontend calls the API — that's fine, it's ready.
+
+Commit: feat(gateway): cors, redis rate-limit, correlation id
+
+Common Day-8 stumbles
+Gateway won't start, error mentions Redis / connection refused → Memurai isn't running, or the spring.data.redis host/port is off. Start Memurai (check Windows Services) and confirm it's on 6379.
+You never get a 429 → the limits might be higher than your test volume, or requests are being counted under different keys. Send more requests faster, or temporarily lower burstCapacity to like 3 to force it.
+#{@ipKeyResolver} error / "bean not found" → the name in the config must exactly match the method name in Step 3 (ipKeyResolver). Check spelling.
+Wrong Redis dependency → make sure it's spring-boot-starter-data-redis-**reactive** (Step 1). The non-reactive one can cause issues in the reactive gateway.
+CORS still fails from a real frontend later → add that frontend's exact address (protocol + host + port) to allowed-origins. It must match exactly, including http/https.

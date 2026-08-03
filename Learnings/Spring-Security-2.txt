@@ -1,0 +1,302 @@
+Spring Security
+1. Create the DTOs below (RegisterRequest with validation, AuthResponse, UserResponse).
+2. Create a SecurityConfig: a BCryptPasswordEncoder bean, an AuthenticationManager bean, and a filter chain
+permitting /api/auth/** and requiring auth elsewhere.
+3. Implement the UserDetailsService (load user by email fi authorities from roles).
+4. Implement AuthService.register: reject duplicate email, hash the password, assign the default role, persist, return
+the identity.
+5. Create AuthController with POST /api/auth/register returning 201.
+6. Test in Postman: register a user; confirm the DB stores a BCrypt hash, not plain text.
+
+___________________________________________________________________________________________________________________
+___________________________________________________________________________________________________________________
+One very important safety rule you'll learn today: we never store a password as plain text. If someone signs up with password pizza123, we do NOT save pizza123 in the database. We scramble it first into something unreadable like `2a$10 N9qo8uL... ` and save that. This scrambling is called hashing, and we use a well-known method called BCrypt. Why? If a hacker ever stole your database, they'd see scrambled gibberish, not people's real passwords. This is a big deal and interviewers love it.
+
+So today = build the "sign up" feature, and make sure the password gets hashed before saving.
+
+New words you'll meet today (each explained once)
+DTO = "Data Transfer Object." A simple box that describes what data comes in or goes out in a request. Example: when someone signs up, the incoming box (RegisterRequest) holds their name, email, password. We keep these separate from the User entity so we control exactly what the outside world can send and see. (For instance, we never send the password back out.)
+Controller = the part that receives web requests. When someone sends "please register me" to a URL, the controller catches it. Think of it as the receptionist who takes your form at the front desk. It should be thin — it just takes the request and hands it to the service.
+Service = where the actual work/logic happens. The controller hands the request to the service, and the service does the real steps: "is this email already taken? scramble the password, save the user." The brain, basically.
+Validation = automatic checking of the incoming data before we do anything. E.g. "email must look like an email," "password must be at least 8 characters." If the data is bad, it's rejected early with a clear error.
+
+So the flow today is: request → Controller (receptionist) → Service (brain: check, hash, save) → saved user.
+
+   POST /api/auth/register
+   { name, email, password }
+            │
+            ▼
+     AuthController        ← receptionist: takes the form
+            │
+            ▼
+      AuthService          ← brain: email taken? → hash password → save
+            │
+            ▼
+      users table          ← new row, password stored SCRAMBLED
+Day 10 — step by step
+Step 1 — Make the DTOs (the in/out boxes)
+
+Create a folder dto inside auth-service/src/main/java/com/fdp/auth/, and inside it two more folders: request and response. Then make these files.
+
+dto/request/RegisterRequest.java — the box for incoming sign-up data:
+
+java
+package com.fdp.auth.dto.request;
+
+import jakarta.validation.constraints.Email;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
+import lombok.Getter;
+import lombok.Setter;
+
+@Getter @Setter
+public class RegisterRequest {
+
+    @NotBlank                       // must not be empty
+    private String fullName;
+
+    @Email                          // must look like an email address
+    @NotBlank
+    private String email;
+
+    @NotBlank
+    @Size(min = 8)                  // at least 8 characters
+    private String password;
+
+    private String phone;           // optional
+}
+
+See those @NotBlank, @Email, @Size labels? Those are the validation rules. Spring checks them automatically. If someone sends a blank email, it's rejected before your code even runs — with a "400 Bad Request" error. You get all that just by adding the labels.
+
+dto/response/AuthResponse.java — the box we send back after sign-up:
+
+java
+package com.fdp.auth.dto.response;
+
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Getter;
+import lombok.Setter;
+import java.util.Set;
+
+@Getter @Setter
+@AllArgsConstructor @Builder
+public class AuthResponse {
+    private String accessToken;     // filled in on Day 11 (login tokens)
+    private String refreshToken;    // filled in on Day 11
+    private String tokenType;
+    private Long expiresIn;
+    private Long userId;
+    private Set<String> roles;
+}
+
+Don't worry that some fields (the tokens) are empty today — those get used on Day 11. For registration we'll mostly just fill in userId and roles.
+
+dto/response/UserResponse.java — a safe "profile" box (notice: no password field):
+
+java
+package com.fdp.auth.dto.response;
+
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Getter;
+import lombok.Setter;
+import java.util.Set;
+
+@Getter @Setter
+@AllArgsConstructor @Builder
+public class UserResponse {
+    private Long id;
+    private String fullName;
+    private String email;
+    private String phone;
+    private Set<String> roles;
+    private boolean enabled;
+}
+
+The whole point of UserResponse having no password is that when we ever send user info back out, the password cannot leak — it's simply not in the box.
+
+Step 2 — Set up Security (the password scrambler + open the sign-up door)
+
+We need two things: (1) a tool that does the BCrypt hashing, and (2) a rule that says "the sign-up and login URLs are public — anyone can reach them without being logged in" (otherwise no one could ever sign up!).
+
+Create a folder config in auth-service/src/main/java/com/fdp/auth/, and inside it SecurityConfig.java:
+
+java
+package com.fdp.auth.config;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.config.annotation.authentication.configuration.AuthenticationConfiguration;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.web.SecurityFilterChain;
+
+@Configuration
+public class SecurityConfig {
+
+    // 1. The password scrambler (BCrypt)
+    @Bean
+    public PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder();
+    }
+
+    // 2. A helper needed for login on Day 11 (define it now, harmless)
+    @Bean
+    public AuthenticationManager authenticationManager(AuthenticationConfiguration config) throws Exception {
+        return config.getAuthenticationManager();
+    }
+
+    // 3. The rules: sign-up/login are public, everything else needs login
+    @Bean
+    public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+        http
+            .csrf(csrf -> csrf.disable())               // off for a simple API
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers("/api/auth/**").permitAll()   // sign-up & login: open to all
+                .anyRequest().authenticated()                  // everything else: must be logged in
+            );
+        return http.build();
+    }
+}
+
+The three @Bean pieces, in plain words: (1) creates the BCrypt scrambler so we can hash passwords; (2) a login helper we'll actually use tomorrow (defining it now does no harm); (3) the door policy — anything under /api/auth/ (sign-up, login) is open, everything else is locked. A bean just means "an object Spring makes and keeps ready for you to use."
+
+Step 3 — Write the Service (the brain that does the work)
+
+Create a folder service in auth-service/src/main/java/com/fdp/auth/, and inside it a sub-folder impl. We make two files: an interface (a list of what the service can do) and the implementation (the actual code). This split is a common Java habit — think of the interface as the menu and the impl as the kitchen.
+
+service/AuthService.java — the menu:
+
+java
+package com.fdp.auth.service;
+
+import com.fdp.auth.dto.request.RegisterRequest;
+import com.fdp.auth.dto.response.AuthResponse;
+
+public interface AuthService {
+    AuthResponse register(RegisterRequest request);
+}
+
+service/impl/AuthServiceImpl.java — the kitchen (the real logic):
+
+java
+package com.fdp.auth.service.impl;
+
+import com.fdp.auth.dto.request.RegisterRequest;
+import com.fdp.auth.dto.response.AuthResponse;
+import com.fdp.auth.entity.Role;
+import com.fdp.auth.entity.User;
+import com.fdp.auth.repository.RoleRepository;
+import com.fdp.auth.repository.UserRepository;
+import com.fdp.auth.service.AuthService;
+import lombok.RequiredArgsConstructor;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Service;
+
+import java.time.Instant;
+import java.util.Set;
+import java.util.stream.Collectors;
+
+@Service                          // "this is a service; Spring, please manage it"
+@RequiredArgsConstructor          // Lombok: auto-creates the constructor for the fields below
+public class AuthServiceImpl implements AuthService {
+
+    // These get handed to us automatically by Spring:
+    private final UserRepository userRepository;
+    private final RoleRepository roleRepository;
+    private final PasswordEncoder passwordEncoder;
+
+    @Override
+    public AuthResponse register(RegisterRequest request) {
+
+        // 1. Is this email already taken? If yes, stop with an error.
+        if (userRepository.existsByEmail(request.getEmail())) {
+            throw new RuntimeException("Email already registered");
+        }
+
+        // 2. Find the default role (a new signup is a CUSTOMER)
+        Role customerRole = roleRepository.findByName("ROLE_CUSTOMER")
+                .orElseThrow(() -> new RuntimeException("Default role missing"));
+
+        // 3. Build the new user, SCRAMBLING the password before saving
+        User user = User.builder()
+                .fullName(request.getFullName())
+                .email(request.getEmail())
+                .password(passwordEncoder.encode(request.getPassword()))  // <-- hashing happens here
+                .phone(request.getPhone())
+                .enabled(true)
+                .roles(Set.of(customerRole))
+                .createdAt(Instant.now())
+                .updatedAt(Instant.now())
+                .build();
+
+        // 4. Save the user to the database
+        User saved = userRepository.save(user);
+
+        // 5. Build a response to send back
+        return AuthResponse.builder()
+                .userId(saved.getId())
+                .tokenType("Bearer")
+                .roles(saved.getRoles().stream().map(Role::getName).collect(Collectors.toSet()))
+                .build();
+    }
+}
+
+Read the five numbered comments — that is the whole feature: check the email isn't taken, get the CUSTOMER role, build the user with the hashed password (passwordEncoder.encode(...) is the scrambling), save it, send back a response.
+
+Two small Lombok notes so nothing looks like magic: @Service tells Spring "this is a worker, manage it." @RequiredArgsConstructor auto-writes the plumbing that hands you the three private final helpers (the repositories and the encoder) — you don't create them yourself; Spring supplies them. This handing-over is called dependency injection, but you don't need the term today — just know Spring fills those in.
+
+(For now we throw a plain RuntimeException when the email is taken. That works. On Day 16 you'll learn a tidier way to turn errors into proper HTTP responses. Fine to keep it simple today.)
+
+Step 4 — Write the Controller (the receptionist)
+
+Create a folder controller in auth-service/src/main/java/com/fdp/auth/, and inside it AuthController.java:
+
+java
+package com.fdp.auth.controller;
+
+import com.fdp.auth.dto.request.RegisterRequest;
+import com.fdp.auth.dto.response.AuthResponse;
+import com.fdp.auth.service.AuthService;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+@RestController                          // "this class handles web requests"
+@RequestMapping("/api/auth")             // all its URLs start with /api/auth
+@RequiredArgsConstructor
+public class AuthController {
+
+    private final AuthService authService;
+
+    @PostMapping("/register")            // handles POST /api/auth/register
+    public ResponseEntity<AuthResponse> register(@Valid @RequestBody RegisterRequest request) {
+        AuthResponse response = authService.register(request);
+        return ResponseEntity.status(HttpStatus.CREATED).body(response);  // 201 = "created"
+    }
+}
+
+Decoding the labels:
+
+@RestController = "this class receives web requests and sends back data."
+@RequestMapping("/api/auth") = every URL in here begins with /api/auth.
+@PostMapping("/register") = this method handles a POST to /api/auth/register. (POST is the HTTP method for "create something / send data.")
+@Valid = "run the validation rules on the incoming box." This is what makes the @NotBlank/@Email checks fire.
+@RequestBody = "the incoming JSON goes into this RegisterRequest box."
+ResponseEntity.status(HttpStatus.CREATED) = reply with status code 201, which means "successfully created." (Status codes are little numbers that tell the caller how it went: 200 = OK, 201 = created, 400 = bad input, 401 = not logged in, etc.)
+
+Notice the controller is tiny — it just takes the request and hands it to the service. That "keep controllers thin" habit is exactly what the project wants.
+
+Step 5 — Run it
+
+Make sure these are up: Postgres (with authdb and its tables from Day 9), the config server (:8888), and discovery (:8761). Then start auth-service:
+
+bash
+mvn -pl auth-service spring-boot:run
+
+Wait for it to boot with no red errors.
