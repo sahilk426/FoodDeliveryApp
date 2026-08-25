@@ -1,15 +1,15 @@
 package com.foodapp.restaurant_service.dto;
 
 import com.foodapp.restaurant_service.entities.ItemCategory;
-import lombok.Getter;
-import lombok.NoArgsConstructor;
-import lombok.Setter;
+import lombok.*;
 
 import java.math.BigDecimal;
 
 @Getter
 @Setter
 @NoArgsConstructor
+@AllArgsConstructor
+@Builder
 public class MenuItemResponse {
 
 	private Long id;

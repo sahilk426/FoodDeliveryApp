@@ -1,0 +1,425 @@
+The story first 🎢
+
+Imagine a theme park. 🎡
+
+Yesterday (Day 10) you learned how a kid signs up at the park — they give their name and a secret password, and the park writes it down.
+
+Today (Day 11) is about coming back to play. When the kid shows up, they say their name and secret password at the gate. The gatekeeper checks: "Is that the right password? Yes!" ✅ Then the gatekeeper snaps a glowing wristband onto the kid's wrist. 🎟️
+
+Now the kid can walk around the park, and every ride just looks at the wristband — "yep, this kid is allowed!" — instead of asking for the password again and again.
+
+That glowing wristband has a special name: a token. (The grown-up name is JWT, but let's just call it a wristband. 🩵)
+
+So today we build two things:
+
+The gate — checks the password (this is called login).
+The wristband machine — makes the glowing wristband after the password is correct.
+   Kid: "I'm Bob, my secret is pizza123"  🗝️
+             │
+             ▼
+        🚪 The Gate  → is the password right?
+             │  yes! ✅
+             ▼
+   🎟️ Wristband Machine → snap! here's your glowing band
+             │
+             ▼
+   Kid can now go on rides 🎠 (shows the band, not the password)
+Two tiny new words 🐣
+Token / JWT = the glowing wristband. It proves "this kid already showed the right password." The kid shows it instead of the password every time.
+Secret key = a special stamp only your park owns. 🖋️ The wristband machine stamps every wristband with this secret stamp. That way, a bad guy can't draw a fake wristband — they don't have your stamp! We keep this stamp hidden (not written in the code).
+
+There are actually two wristbands:
+
+🎟️ access wristband — the everyday one. It glows for a short time (like 15 minutes), then fades.
+🔄 refresh wristband — a backup one. When the short one fades, this lets the kid get a fresh one without typing their password again. Lasts longer (like 7 days). We just make it today; we use it more on Day 12.
+Day 11 — step by step 🚶
+Step 1 — Put the secret stamp somewhere safe 🖋️
+
+The wristband machine needs its secret stamp. We keep it in the config server (not in the code). Open config-repo/auth-service.yml and add these lines at the bottom:
+
+yaml
+security:
+  jwt:
+    secret: "ThisIsAReallyLongSecretKeyThatYouShouldKeepPrivate12345678"
+    access-ttl: 900000        # how long the everyday band glows: 15 minutes (in milliseconds)
+    refresh-ttl: 604800000    # how long the backup band lasts: 7 days
+
+In kid words: secret is your special stamp. access-ttl is "the glowing band fades after 15 minutes." refresh-ttl is "the backup band lasts 7 days." (Make the secret nice and long — a short stamp is easy to copy.)
+
+Step 2 — Make sure the wristband tools are added 🧰
+
+Remember on Day 9 we added jjwt-api (part of the wristband kit). The kit has three parts — let's make sure all three are in auth-service/pom.xml:
+
+xml
+<dependency>
+  <groupId>io.jsonwebtoken</groupId>
+  <artifactId>jjwt-api</artifactId>
+  <version>0.11.5</version>
+</dependency>
+<dependency>
+  <groupId>io.jsonwebtoken</groupId>
+  <artifactId>jjwt-impl</artifactId>
+  <version>0.11.5</version>
+  <scope>runtime</scope>
+</dependency>
+<dependency>
+  <groupId>io.jsonwebtoken</groupId>
+  <artifactId>jjwt-jackson</artifactId>
+  <version>0.11.5</version>
+  <scope>runtime</scope>
+</dependency>
+
+If you only had the first one, add the other two now. Reload Maven. (These three together are the full wristband-making kit.)
+
+Step 3 — Build the wristband machine 🎟️
+
+This machine makes wristbands and can also check if a wristband is real. Make a new file JwtService.java in auth-service/src/main/java/com/fdp/auth/service/:
+
+java
+package com.fdp.auth.service;
+
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.SignatureAlgorithm;
+import io.jsonwebtoken.security.Keys;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+
+import javax.crypto.SecretKey;
+import java.nio.charset.StandardCharsets;
+import java.util.Date;
+import java.util.Map;
+
+@Service
+public class JwtService {
+
+    // grab the secret stamp and the timings from config (Step 1)
+    @Value("${security.jwt.secret}")
+    private String secret;
+
+    @Value("${security.jwt.access-ttl}")
+    private long accessTtl;
+
+    @Value("${security.jwt.refresh-ttl}")
+    private long refreshTtl;
+
+    // turn the secret text into a real "stamp" the machine can use
+    private SecretKey key() {
+        return Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+    }
+
+    // 🎟️ make the everyday (access) wristband
+    public String createAccessToken(Long userId, String roles) {
+        Date now = new Date();
+        Date expiry = new Date(now.getTime() + accessTtl);
+        return Jwts.builder()
+                .setSubject(String.valueOf(userId))   // whose band is this
+                .claim("roles", roles)                // what the kid is allowed to do
+                .setIssuedAt(now)
+                .setExpiration(expiry)                // when it fades
+                .signWith(key(), SignatureAlgorithm.HS256)   // stamp it! 🖋️
+                .compact();
+    }
+
+    // 🔄 make the backup (refresh) wristband
+    public String createRefreshToken(Long userId) {
+        Date now = new Date();
+        Date expiry = new Date(now.getTime() + refreshTtl);
+        return Jwts.builder()
+                .setSubject(String.valueOf(userId))
+                .setIssuedAt(now)
+                .setExpiration(expiry)
+                .signWith(key(), SignatureAlgorithm.HS256)
+                .compact();
+    }
+
+    // 🔎 read what's inside a wristband (used later)
+    public Claims extractClaims(String token) {
+        return Jwts.parserBuilder().setSigningKey(key()).build()
+                .parseClaimsJws(token).getBody();
+    }
+
+    // ✅ is this wristband real and not faded?
+    public boolean isValid(String token) {
+        try {
+            extractClaims(token);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+}
+
+In kid words: createAccessToken = "make the everyday glowing band." createRefreshToken = "make the backup band." signWith(...) = "stamp it with our secret stamp so no one can fake it." isValid = "is this band real?" The @Value lines just fetch the stamp and timings you set in Step 1.
+
+Step 4 — Teach the gate how to look up a kid 🚪
+
+To check a password, the gate needs to find the kid by their email first. Spring uses a special helper for this called a UserDetailsService. Make a file AppUserDetailsService.java in auth-service/src/main/java/com/fdp/auth/service/:
+
+java
+package com.fdp.auth.service;
+
+import com.fdp.auth.entity.User;
+import com.fdp.auth.repository.UserRepository;
+import lombok.RequiredArgsConstructor;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.userdetails.UserDetails;
+import org.springframework.security.core.userdetails.UserDetailsService;
+import org.springframework.security.core.userdetails.UsernameNotFoundException;
+import org.springframework.stereotype.Service;
+
+import java.util.stream.Collectors;
+
+@Service
+@RequiredArgsConstructor
+public class AppUserDetailsService implements UserDetailsService {
+
+    private final UserRepository userRepository;
+
+    @Override
+    public UserDetails loadUserByUsername(String email) throws UsernameNotFoundException {
+        // find the kid by email
+        User user = userRepository.findByEmail(email)
+                .orElseThrow(() -> new UsernameNotFoundException("No user with email: " + email));
+
+        // hand Spring the kid's email, scrambled password, and what they're allowed to do
+        return org.springframework.security.core.userdetails.User
+                .withUsername(user.getEmail())
+                .password(user.getPassword())
+                .authorities(user.getRoles().stream()
+                        .map(r -> new SimpleGrantedAuthority(r.getName()))
+                        .collect(Collectors.toList()))
+                .build();
+    }
+}
+
+Kid words: this is the gate's "find the kid by name" book. 📖 Spring will use it, together with the password scrambler from Day 10, to check "is the password right?"
+
+Step 5 — Add the "login" step to the brain 🧠
+
+Remember the service (the brain) from Day 10? We add a new skill: login. First, add it to the menu.
+
+Open service/AuthService.java and add one line so it looks like this:
+
+java
+package com.fdp.auth.service;
+
+import com.fdp.auth.dto.request.LoginRequest;
+import com.fdp.auth.dto.request.RegisterRequest;
+import com.fdp.auth.dto.response.AuthResponse;
+
+public interface AuthService {
+    AuthResponse register(RegisterRequest request);
+    AuthResponse login(LoginRequest request);      // 👈 new skill today
+}
+
+We need a box for the incoming login data. Make dto/request/LoginRequest.java:
+
+java
+package com.fdp.auth.dto.request;
+
+import jakarta.validation.constraints.NotBlank;
+import lombok.Getter;
+import lombok.Setter;
+
+@Getter @Setter
+public class LoginRequest {
+    @NotBlank
+    private String email;
+    @NotBlank
+    private String password;
+}
+
+Now the real work. Open service/impl/AuthServiceImpl.java. We'll add a couple of helpers at the top and the new login method. Here's the updated file (your register from Day 10 stays — I've kept it):
+
+java
+package com.fdp.auth.service.impl;
+
+import com.fdp.auth.dto.request.LoginRequest;
+import com.fdp.auth.dto.request.RegisterRequest;
+import com.fdp.auth.dto.response.AuthResponse;
+import com.fdp.auth.entity.Role;
+import com.fdp.auth.entity.RefreshToken;
+import com.fdp.auth.entity.User;
+import com.fdp.auth.repository.RefreshTokenRepository;
+import com.fdp.auth.repository.RoleRepository;
+import com.fdp.auth.repository.UserRepository;
+import com.fdp.auth.service.AuthService;
+import com.fdp.auth.service.JwtService;
+import lombok.RequiredArgsConstructor;
+import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Service;
+
+import java.time.Instant;
+import java.util.Set;
+import java.util.stream.Collectors;
+
+@Service
+@RequiredArgsConstructor
+public class AuthServiceImpl implements AuthService {
+
+    private final UserRepository userRepository;
+    private final RoleRepository roleRepository;
+    private final RefreshTokenRepository refreshTokenRepository;
+    private final PasswordEncoder passwordEncoder;
+    private final JwtService jwtService;                  // 👈 the wristband machine
+    private final AuthenticationManager authenticationManager;   // 👈 the gate’s password checker
+
+    // ---- Day 10: sign up ----
+    @Override
+    public AuthResponse register(RegisterRequest request) {
+        if (userRepository.existsByEmail(request.getEmail())) {
+            throw new RuntimeException("Email already registered");
+        }
+        Role customerRole = roleRepository.findByName("ROLE_CUSTOMER")
+                .orElseThrow(() -> new RuntimeException("Default role missing"));
+        User user = User.builder()
+                .fullName(request.getFullName())
+                .email(request.getEmail())
+                .password(passwordEncoder.encode(request.getPassword()))
+                .phone(request.getPhone())
+                .enabled(true)
+                .roles(Set.of(customerRole))
+                .createdAt(Instant.now())
+                .updatedAt(Instant.now())
+                .build();
+        User saved = userRepository.save(user);
+        return AuthResponse.builder()
+                .userId(saved.getId())
+                .tokenType("Bearer")
+                .roles(saved.getRoles().stream().map(Role::getName).collect(Collectors.toSet()))
+                .build();
+    }
+
+    // ---- Day 11: log in ----
+    @Override
+    public AuthResponse login(LoginRequest request) {
+
+        // 1. Check the password at the gate. If wrong, this throws an error.
+        authenticationManager.authenticate(
+                new UsernamePasswordAuthenticationToken(request.getEmail(), request.getPassword()));
+
+        // 2. Password was right! Find the kid.
+        User user = userRepository.findByEmail(request.getEmail())
+                .orElseThrow(() -> new RuntimeException("User not found"));
+
+        // 3. Gather what the kid is allowed to do (their roles), as text
+        String roles = user.getRoles().stream()
+                .map(Role::getName).collect(Collectors.joining(","));
+
+        // 4. Snap on the wristbands! 🎟️🔄
+        String accessToken = jwtService.createAccessToken(user.getId(), roles);
+        String refreshToken = jwtService.createRefreshToken(user.getId());
+
+        // 5. Remember the backup band (save it)
+        refreshTokenRepository.save(RefreshToken.builder()
+                .token(refreshToken)
+                .user(user)
+                .expiryDate(Instant.now().plusSeconds(604800)) // 7 days
+                .build());
+
+        // 6. Give both bands back to the kid
+        return AuthResponse.builder()
+                .accessToken(accessToken)
+                .refreshToken(refreshToken)
+                .tokenType("Bearer")
+                .expiresIn(900L)
+                .userId(user.getId())
+                .roles(user.getRoles().stream().map(Role::getName).collect(Collectors.toSet()))
+                .build();
+    }
+}
+
+Read the 6 little numbered steps in login — that's the whole thing in kid words: check the password ✅, find the kid, see what they're allowed to do, make the two wristbands 🎟️🔄, remember the backup band, hand them over. The gate’s password check is that authenticationManager.authenticate(...) line — if the password is wrong, it stops right there with an error (which becomes a "401" — "nope!").
+
+Step 6 — Add the "login" door to the receptionist 🛎️
+
+Open controller/AuthController.java and add the login method. Now it has both register (Day 10) and login (today):
+
+java
+package com.fdp.auth.controller;
+
+import com.fdp.auth.dto.request.LoginRequest;
+import com.fdp.auth.dto.request.RegisterRequest;
+import com.fdp.auth.dto.response.AuthResponse;
+import com.fdp.auth.service.AuthService;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/api/auth")
+@RequiredArgsConstructor
+public class AuthController {
+
+    private final AuthService authService;
+
+    @PostMapping("/register")
+    public ResponseEntity<AuthResponse> register(@Valid @RequestBody RegisterRequest request) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(authService.register(request));
+    }
+
+    @PostMapping("/login")                          // 👈 new door today
+    public ResponseEntity<AuthResponse> login(@Valid @RequestBody LoginRequest request) {
+        return ResponseEntity.ok(authService.login(request));   // 200 = "all good"
+    }
+}
+
+In kid words: a new door at /api/auth/login. Someone knocks with their email + password, and gets wristbands back. ResponseEntity.ok(...) means reply with 200 ("all good!").
+
+Step 7 — Run it ▶️
+
+Have these running: Postgres (with your user Bob from Day 10 inside), config server (:8888), discovery (:8761), and the gateway (:8080). Then start auth-service:
+
+bash
+mvn -pl auth-service spring-boot:run
+
+Wait for it to finish with no red errors.
+
+Step 8 — Log in and get your wristband! 🎟️🎉
+
+Use the same email + password you signed up Bob with on Day 10.
+
+In Postman:
+
+New request → POST
+URL: http://localhost:8080/api/auth/login
+Body → raw → JSON, paste:
+json
+   {
+     "email": "bob@example.com",
+     "password": "pizza123"
+   }
+Send.
+
+What you want to see: status 200, and a response with a long accessToken and a long refreshToken — those long scrambly strings are your wristbands! 🎟️ They look like eyJhbGciOi.... (three chunks separated by dots).
+
+Or curl:
+
+bash
+curl -X POST http://localhost:8080/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"bob@example.com","password":"pizza123"}'
+Step 9 — Peek inside the wristband (fun!) 🔎
+
+Copy the long accessToken from the response. Go to the website jwt.io, and paste it in the box on the left. On the right you'll see what's inside the wristband — you should spot your user id (as sub) and the roles. Cool, right? That's the info every ride reads off the band. 🎠
+
+Step 10 — Try a WRONG password (it should say no!) 🙅
+
+Send the login again but with a wrong password like "wrongpass". You should get a 401 Unauthorized — that's the gate saying "nope, that's not the right secret!" Seeing the 401 for a bad password means your gate works correctly. ✅
+
+If you got wristbands for the right password 🎟️ and a 401 for the wrong password 🙅 → Day 11 is done! 🎉🎉
+
+Commit: feat(auth): login issuing jwt access+refresh
+
+Uh-oh fixes (all normal!) 🩹
+401 even with the RIGHT password → the gate can't match the password. Usually the AuthenticationManager bean (added Day 10, Step 2) is missing, or the AppUserDetailsService (Step 4) isn't there. Make sure both exist and restart.
+Error about the secret / "key too short" → your secret in Step 1 is too small. Make it longer (lots of characters) and restart. BCrypt-style stamps like a good long secret.
+500 error saying a bean is missing → you probably forgot to add jwtService or authenticationManager to the list at the top of AuthServiceImpl. Check Step 5.
+Can't reach :8080 → the gateway isn't running. Start it, or test auth-service on a fixed port.
+jjwt errors at runtime → make sure all three jjwt pieces are added (Step 2), not just the first.
+Always read the error from the bottom — the last Caused by: line is the real boo-boo. 🔍

@@ -1,0 +1,305 @@
+What's the problem today?
+
+Right now only auth-service knows how to read a token. It can check "is this wristband real?" because you built JwtService and JwtAuthFilter inside it.
+
+But your gateway and all your future services (restaurant, order, payment...) have no idea what a token is. If someone sent a token to them, they'd just shrug. 🤷
+
+Today you fix that. You teach the gateway and the services to check tokens too.
+
+The important idea: check it TWICE 🔒🔒
+
+This sounds silly at first — why check the same token twice? Here's why:
+
+Check 1 — at the gateway (the front door). A quick, rough check: "is this token real at all? Not fake, not expired?" If it's bad, the gateway rejects it right there, and the request never even reaches your services. Fast and saves work.
+
+Check 2 — inside each service. The service checks the token again by itself.
+
+Why bother the second time? Because a service must never blindly trust that a request came through the gateway. Imagine someone on your network calls order-service directly, skipping the gateway. If order-service trusted everything it received, that person walks right in. 😱 By checking the token itself, the service is safe no matter where the request came from.
+
+The grown-up name for this is defense in depth — two locks are better than one.
+
+      request with token 🎟️
+              │
+              ▼
+     🚪 GATEWAY  → check 1: is the token real?  ❌ → 401, stop here
+              │  ✅ ok, pass it on
+              ▼
+     🏠 SERVICE  → check 2: is the token real?  (check again, don't trust!)
+              │  ✅
+              ▼
+        do the work
+One new word: Resource Server
+
+Instead of you writing a token-checking filter in every service (tedious!), Spring has a ready-made version. You just add one dependency and a few settings, and the service automatically checks tokens.
+
+The name for this ready-made piece is OAuth2 Resource Server. Don't worry about the fancy name. Think of it as: "the pre-built token checker." 🔍
+
+A "resource server" just means "a service that holds stuff people want, and needs to check tokens before handing it over." That's all your services.
+
+Very important: everyone needs the SAME secret 🖋️
+
+Remember the secret stamp from Day 11? auth-service uses it to stamp tokens.
+
+Now the gateway and services need to check that stamp. To check a stamp, you need the same stamp. So every service must use the exact same secret as auth-service.
+
+This is why the secret lives in the config server — one place, everybody reads the same value. If the secrets don't match, every request will fail with 401, and this is the #1 problem people hit today. ⚠️
+
+Day 13 — step by step
+Step 1 — Put the secret where EVERYONE can read it
+
+Right now your secret is in config-repo/auth-service.yml — only auth-service sees it. We need to move it to the shared file so all services get it.
+
+Open config-repo/application.yml (the shared one every service inherits) and add:
+
+yaml
+security:
+  jwt:
+    secret: "ThisIsAReallyLongSecretKeyThatYouShouldKeepPrivate12345678"
+
+Then open config-repo/auth-service.yml and delete the secret: line from there (keep access-ttl and refresh-ttl — those are auth-only). It should now look like:
+
+yaml
+security:
+  jwt:
+    access-ttl: 900000
+    refresh-ttl: 604800000
+
+Now auth-service still gets the secret (inherited from application.yml), and so does everyone else. ✅
+
+⚠️ Use the exact same secret text you used on Day 11. If you change even one character, tokens you made earlier stop working (just log in again to get new ones).
+
+Step 2 — Add the token checker to the gateway
+
+Open infra-api-gateway/pom.xml and add:
+
+xml
+<dependency>
+  <groupId>org.springframework.boot</groupId>
+  <artifactId>spring-boot-starter-oauth2-resource-server</artifactId>
+</dependency>
+<dependency>
+  <groupId>org.springframework.boot</groupId>
+  <artifactId>spring-boot-starter-security</artifactId>
+</dependency>
+
+Reload Maven.
+
+Step 3 — Tell the gateway which pages are public
+
+The gateway now needs rules: sign-up and login must stay open (people can't log in if login needs a token! 🐔🥚), everything else needs a token.
+
+Create SecurityConfig.java in infra-api-gateway/src/main/java/com/fdp/gateway/:
+
+java
+package com.fdp.gateway;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.security.config.annotation.web.reactive.EnableWebFluxSecurity;
+import org.springframework.security.config.web.server.ServerHttpSecurity;
+import org.springframework.security.web.server.SecurityWebFilterChain;
+
+@Configuration
+@EnableWebFluxSecurity                     // reactive version (gateway is reactive!)
+public class SecurityConfig {
+
+    @Bean
+    public SecurityWebFilterChain filterChain(ServerHttpSecurity http) {
+        http
+            .csrf(csrf -> csrf.disable())
+            .authorizeExchange(ex -> ex
+                // 👇 these stay OPEN — no token needed
+                .pathMatchers("/api/auth/register",
+                              "/api/auth/login",
+                              "/api/auth/refresh").permitAll()
+                .pathMatchers("/hello/**").permitAll()      // our test route, keep open for now
+                // 👇 everything else needs a valid token
+                .anyExchange().authenticated()
+            )
+            // 👇 turn on the pre-built token checker
+            .oauth2ResourceServer(oauth -> oauth.jwt(jwt -> {}));
+
+        return http.build();
+    }
+}
+
+Two things to notice:
+
+This uses ServerHttpSecurity and SecurityWebFilterChain, not the HttpSecurity you used in auth-service. That's because the gateway is reactive (remember Day 7 — different engine). Easy mistake: copying auth-service's SecurityConfig here won't work. Different class names.
+.oauth2ResourceServer(...) is the one line that switches on token checking. 🔍
+Step 4 — Give the gateway the secret to check with
+
+The checker needs to know the secret. Open config-repo/api-gateway.yml and add this inside the existing spring: section:
+
+yaml
+spring:
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          secret-key: ${security.jwt.secret}
+
+That ${security.jwt.secret} means "use the value from security.jwt.secret" — the one you put in the shared application.yml in Step 1. So you never type the secret twice. 👍
+
+Your config-repo/api-gateway.yml should now roughly be:
+
+yaml
+server:
+  port: 8080
+
+eureka:
+  client:
+    service-url:
+      defaultZone: http://localhost:8761/eureka
+
+spring:
+  data:
+    redis:
+      host: localhost
+      port: 6379
+
+  security:                               # 👈 new today
+    oauth2:
+      resourceserver:
+        jwt:
+          secret-key: ${security.jwt.secret}
+
+  cloud:
+    gateway:
+      globalcors:
+        cors-configurations:
+          '[/**]':
+            allowed-origins:
+              - "http://localhost:3000"
+            allowed-methods: [GET, POST, PUT, PATCH, DELETE]
+            allowed-headers: "*"
+            allow-credentials: true
+
+      routes:
+        - id: hello-route
+          uri: lb://hello-service
+          predicates:
+            - Path=/hello/**
+          filters:
+            - StripPrefix=1
+            - name: RequestRateLimiter
+              args:
+                key-resolver: "#{@ipKeyResolver}"
+                redis-rate-limiter.replenishRate: 5
+                redis-rate-limiter.burstCapacity: 10
+Step 5 — Pass the user's identity downstream
+
+Nice extra: the gateway already figured out who the user is. Let's have it tell the services, by adding headers.
+
+Create IdentityForwardFilter.java in infra-api-gateway/src/main/java/com/fdp/gateway/:
+
+java
+package com.fdp.gateway;
+
+import org.springframework.cloud.gateway.filter.GatewayFilterChain;
+import org.springframework.cloud.gateway.filter.GlobalFilter;
+import org.springframework.core.annotation.Order;
+import org.springframework.security.core.context.ReactiveSecurityContextHolder;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
+import org.springframework.stereotype.Component;
+import org.springframework.web.server.ServerWebExchange;
+import reactor.core.publisher.Mono;
+
+@Component
+@Order(0)
+public class IdentityForwardFilter implements GlobalFilter {
+
+    @Override
+    public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
+
+        return ReactiveSecurityContextHolder.getContext()
+            .map(ctx -> ctx.getAuthentication())
+            .filter(auth -> auth instanceof JwtAuthenticationToken)
+            .map(auth -> {
+                Jwt jwt = ((JwtAuthenticationToken) auth).getToken();
+                String userId = jwt.getSubject();                       // who
+                String roles = jwt.getClaimAsString("roles");           // what they can do
+
+                // add them as headers so services can read them easily
+                return exchange.mutate().request(r -> r
+                        .header("X-User-Id", userId == null ? "" : userId)
+                        .header("X-User-Roles", roles == null ? "" : roles))
+                        .build();
+            })
+            .defaultIfEmpty(exchange)         // no token (public page)? pass through unchanged
+            .flatMap(chain::filter);
+    }
+}
+
+Now every request that reaches a service carries X-User-Id and X-User-Roles. Handy — but remember: services still check the token themselves. These headers are a convenience, not the security. 🔒
+
+Step 6 — Teach auth-service to be a resource server too
+
+auth-service has its own hand-written filter from Day 12, which works fine. But for consistency (and because every other service will do it this way), let's turn on method security here — that's what lets you protect things by role later, with labels like @PreAuthorize("hasRole('OWNER')").
+
+Open auth-service/src/main/java/com/fdp/auth/config/SecurityConfig.java and add one annotation at the top:
+
+java
+@Configuration
+@EnableMethodSecurity              // 👈 add this line
+@RequiredArgsConstructor
+public class SecurityConfig {
+
+And add the import:
+
+java
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
+
+That's all for auth-service today. Its Day-12 filter keeps doing the token reading. ✅
+
+(You'll add the full resource-server setup to restaurant-service on Day 15, when that service actually exists. I'll show you the exact block then — it's short.)
+
+Step 7 — Restart and test
+
+Start in order: config server (:8888) → discovery (:8761) → auth-service → gateway (:8080).
+
+Restart the gateway and config server for sure, since their settings changed.
+
+Step 8 — Try the tests 🧪
+
+8a. Login still works (public page) → POST http://localhost:8080/api/auth/login
+
+json
+{ "email": "bob@example.com", "password": "pizza123" }
+
+Should give 200 and tokens. ✅ (If this fails, login isn't in the permitAll() list.)
+
+Copy the accessToken.
+
+8b. Protected page with NO token → GET http://localhost:8080/api/auth/me
+
+Send with no headers. You should get 401 Unauthorized — and importantly, this 401 now comes from the gateway, before the request even reaches auth-service. ✅
+
+8c. Protected page WITH the token → GET http://localhost:8080/api/auth/me
+
+Headers tab:
+
+Key: Authorization
+Value: Bearer PASTE_ACCESS_TOKEN
+
+Should give 200 and Bob's profile. ✅ It passed both locks.
+
+8d. A broken token → same request, but change a few letters in the middle of the token.
+
+Should give 401. ✅ The stamp doesn't match, so it's rejected.
+
+8e. An expired token → if you have an old token from over 15 minutes ago, try it. Should be 401. ✅ (Or just wait 15 min and retry a token.)
+
+If no-token gives 401, a good token gives 200, and a tampered token gives 401 → Day 13 is done! 🎉
+
+Commit: feat(security): resource-server validation at edge and services
+
+Common problems (read this if stuck!)
+EVERYTHING gives 401, even with a good token → 99% of the time the secrets don't match. Check that security.jwt.secret in config-repo/application.yml is exactly the same text auth-service used to make the token. Also make sure you deleted the old duplicate secret from auth-service.yml. Then restart the config server and the gateway.
+Secret too short error → make the secret longer (32+ characters). HS256 needs a decent length.
+Gateway won't start, error about HttpSecurity / WebSecurityConfigurerAdapter → you used the non-reactive classes. The gateway needs ServerHttpSecurity, SecurityWebFilterChain, and @EnableWebFluxSecurity (Step 3).
+Login itself gives 401 → /api/auth/login isn't in permitAll(). Check spelling of the paths in Step 3. (This is the chicken-and-egg trap!)
+/hello/** now gives 401 → you removed it from permitAll(). It's just a test route, keep it open (Step 3).
+Rate limiter breaks → the key resolver from Day 8 keys by IP, which still works. If you later switch it to key by user, it'll need the token — fine, since protected routes now have one.
+Read errors bottom-up — the last Caused by: is the real cause. 🔍
