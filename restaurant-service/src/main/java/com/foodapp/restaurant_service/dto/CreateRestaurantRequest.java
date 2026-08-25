@@ -5,9 +5,13 @@ import jakarta.validation.constraints.DecimalMax;
 import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
-import lombok.Data;
+import lombok.*;
 
-@Data
+@Getter
+@Setter
+@NoArgsConstructor
+@AllArgsConstructor
+@Builder
 public class CreateRestaurantRequest {
 
 	@NotBlank
@@ -15,9 +19,11 @@ public class CreateRestaurantRequest {
 
 	private String description;
 
-	private CuisineType cuisineType;
+	private String cuisineType;
 
 	private String address;
+
+	private String city;
 
 	@NotNull
 	@DecimalMin("-90.0")

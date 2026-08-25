@@ -1,15 +1,25 @@
 package com.foodapp.restaurant_service.dto;
 
-import lombok.Getter;
-import lombok.NoArgsConstructor;
-import lombok.Setter;
+import lombok.*;
 
 import java.util.List;
 
 @Getter
 @Setter
 @NoArgsConstructor
-public class RestaurantDetailResponse extends RestaurantResponse {
+@AllArgsConstructor
+@Builder
+public class RestaurantDetailResponse {
 
+	private Long id;
+	private String name;
+	private String description;
+	private String cuisineType;
+	private String addressLine;
+	private String city;
+	private Double latitude;
+	private Double longitude;
+	private boolean open;
+	private Double rating;
 	private List<MenuItemResponse> menuItems;
 }

@@ -3,3 +3,7 @@ spring:
     name: auth-service
   config:
     import: "optional:configserver:http://localhost:8888"
+  cloud:
+    config:
+      username: userconfig
+      password: password

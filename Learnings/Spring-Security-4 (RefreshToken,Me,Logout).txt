@@ -1,0 +1,410 @@
+Today is the last day of auth-service. You finish four things:
+
+Refresh — get a new access token when the old one expires (you saw this code last message).
+/me — a page that says "who am I?"
+Logout — throw away the refresh token so it stops working.
+JWT filter — the piece that makes protected pages actually read your token.
+
+That fourth one is the big new idea today, so let me explain it first.
+
+What is the JWT filter, and why do we need it?
+
+Right now you have a problem you might not have noticed. When you log in, you get an access token. But nothing in your app reads it yet. If you call a protected page and send your token, the app ignores it and says "you're not logged in." 🙅
+
+The JWT filter fixes that. A filter is a small piece of code that runs on every single request before it reaches your controller. Its job today:
+
+Look at the incoming request for a token.
+If there's a valid token, tell Spring "this request belongs to user 42, and they have these roles."
+Let the request continue.
+
+After the filter does this, Spring knows who's calling, so protected pages work and /me can answer "who am I?"
+
+Where does the token live in a request? In a header (extra label on the request) called Authorization, and it looks like this:
+
+Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI0MiI...
+
+The word Bearer then a space, then the token. The filter's first job is to grab the part after Bearer .
+
+request comes in
+      │
+      ▼
+  JWT filter  ← reads "Authorization: Bearer ..." header
+      │         valid? → tell Spring who this user is
+      ▼
+  Controller  ← now it knows who's calling ✅
+Day 12 — step by step
+Step 1 — Add the RefreshRequest box
+
+If you didn't add this last message, create dto/request/RefreshRequest.java:
+
+java
+package com.fdp.auth.dto.request;
+
+import jakarta.validation.constraints.NotBlank;
+import lombok.Getter;
+import lombok.Setter;
+
+@Getter @Setter
+public class RefreshRequest {
+    @NotBlank
+    private String refreshToken;
+}
+Step 2 — Add the three new skills to the menu
+
+Open service/AuthService.java and add three lines:
+
+java
+package com.fdp.auth.service;
+
+import com.fdp.auth.dto.request.LoginRequest;
+import com.fdp.auth.dto.request.RefreshRequest;
+import com.fdp.auth.dto.request.RegisterRequest;
+import com.fdp.auth.dto.response.AuthResponse;
+import com.fdp.auth.dto.response.UserResponse;
+
+public interface AuthService {
+    AuthResponse register(RegisterRequest request);
+    AuthResponse login(LoginRequest request);
+    AuthResponse refresh(RefreshRequest request);      // 👈 new
+    UserResponse getCurrentUser(Long userId);          // 👈 new
+    void logout(RefreshRequest request);               // 👈 new
+}
+Step 3 — Write the three methods in the brain
+
+Open service/impl/AuthServiceImpl.java. Keep your register and login from before, and add these three methods inside the class:
+
+java
+// ---------- 1. REFRESH: give a new access token ----------
+@Override
+public AuthResponse refresh(RefreshRequest request) {
+
+    String token = request.getRefreshToken();
+
+    // is the token real and not expired?
+    if (!jwtService.isValid(token)) {
+        throw new RuntimeException("Refresh token is invalid or expired");
+    }
+
+    // do we still remember it? (logout deletes it)
+    RefreshToken stored = refreshTokenRepository.findByToken(token)
+            .orElseThrow(() -> new RuntimeException("Refresh token not recognised"));
+
+    // has our saved copy passed its expiry date?
+    if (stored.getExpiryDate().isBefore(Instant.now())) {
+        refreshTokenRepository.delete(stored);
+        throw new RuntimeException("Refresh token expired");
+    }
+
+    // which user is this? (read from database)
+    User user = stored.getUser();
+
+    // grab FRESH roles from the database
+    String roles = user.getRoles().stream()
+            .map(Role::getName)
+            .collect(Collectors.joining(","));
+
+    // make a new access token with those fresh roles
+    String newAccessToken = jwtService.createAccessToken(user.getId(), roles);
+
+    return AuthResponse.builder()
+            .accessToken(newAccessToken)
+            .refreshToken(token)                 // same refresh token stays valid
+            .tokenType("Bearer")
+            .expiresIn(900L)
+            .userId(user.getId())
+            .roles(user.getRoles().stream().map(Role::getName).collect(Collectors.toSet()))
+            .build();
+}
+
+// ---------- 2. WHO AM I ----------
+@Override
+public UserResponse getCurrentUser(Long userId) {
+    User user = userRepository.findById(userId)
+            .orElseThrow(() -> new RuntimeException("User not found"));
+
+    return UserResponse.builder()
+            .id(user.getId())
+            .fullName(user.getFullName())
+            .email(user.getEmail())
+            .phone(user.getPhone())
+            .enabled(user.isEnabled())
+            .roles(user.getRoles().stream().map(Role::getName).collect(Collectors.toSet()))
+            .build();
+}
+
+// ---------- 3. LOGOUT ----------
+@Override
+public void logout(RefreshRequest request) {
+    // delete the refresh token so it can never be used again
+    refreshTokenRepository.findByToken(request.getRefreshToken())
+            .ifPresent(refreshTokenRepository::delete);
+}
+
+Simple summary of each:
+
+refresh — check the token, find the user, read fresh roles from the database, make a new access token.
+getCurrentUser — find the user by id, return their profile (no password — UserResponse has no password field).
+logout — delete the saved refresh token. Now it won't work anymore.
+
+Make sure these imports are at the top of the file (add any that are missing):
+
+java
+import com.fdp.auth.dto.request.RefreshRequest;
+import com.fdp.auth.dto.response.UserResponse;
+import com.fdp.auth.entity.RefreshToken;
+Step 4 — Write the JWT filter (the new idea today)
+
+Create a folder security in auth-service/src/main/java/com/fdp/auth/, and inside it JwtAuthFilter.java:
+
+java
+package com.fdp.auth.security;
+
+import com.fdp.auth.service.JwtService;
+import io.jsonwebtoken.Claims;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import lombok.RequiredArgsConstructor;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.stereotype.Component;
+import org.springframework.web.filter.OncePerRequestFilter;
+
+import java.io.IOException;
+import java.util.Arrays;
+import java.util.List;
+import java.util.stream.Collectors;
+
+@Component
+@RequiredArgsConstructor
+public class JwtAuthFilter extends OncePerRequestFilter {
+
+    private final JwtService jwtService;
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest request,
+                                    HttpServletResponse response,
+                                    FilterChain chain) throws ServletException, IOException {
+
+        // 1. Look for the Authorization header
+        String header = request.getHeader("Authorization");
+
+        // 2. If there's no "Bearer ..." token, just move on (page may be public)
+        if (header == null || !header.startsWith("Bearer ")) {
+            chain.doFilter(request, response);
+            return;
+        }
+
+        // 3. Cut off the word "Bearer " to get the token itself
+        String token = header.substring(7);
+
+        // 4. If the token is good, read what's inside and tell Spring who this is
+        if (jwtService.isValid(token)) {
+
+            Claims claims = jwtService.extractClaims(token);
+
+            Long userId = Long.valueOf(claims.getSubject());        // who
+            String rolesText = claims.get("roles", String.class);   // what they can do
+
+            List<SimpleGrantedAuthority> authorities =
+                    (rolesText == null || rolesText.isBlank())
+                        ? List.of()
+                        : Arrays.stream(rolesText.split(","))
+                                .map(SimpleGrantedAuthority::new)
+                                .collect(Collectors.toList());
+
+            UsernamePasswordAuthenticationToken auth =
+                    new UsernamePasswordAuthenticationToken(userId, null, authorities);
+
+            // this line = "Spring, this request belongs to this user"
+            SecurityContextHolder.getContext().setAuthentication(auth);
+        }
+
+        // 5. Let the request continue
+        chain.doFilter(request, response);
+    }
+}
+
+The 5 comments are the whole thing. The important line is SecurityContextHolder.getContext().setAuthentication(auth) — that's where Spring learns who's calling. OncePerRequestFilter just means "run this once per request."
+
+Notice we stored the userId as the identity (not the email). That's handy — /me can read the id directly.
+
+Step 5 — Plug the filter into SecurityConfig
+
+The filter exists, but Spring isn't using it yet. Open config/SecurityConfig.java and update it (changes marked):
+
+java
+package com.fdp.auth.config;
+
+import com.fdp.auth.security.JwtAuthFilter;                        // 👈 new
+import lombok.RequiredArgsConstructor;                             // 👈 new
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.config.annotation.authentication.configuration.AuthenticationConfiguration;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.http.SessionCreationPolicy;   // 👈 new
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter; // 👈 new
+
+@Configuration
+@RequiredArgsConstructor                                            // 👈 new
+public class SecurityConfig {
+
+    private final JwtAuthFilter jwtAuthFilter;                      // 👈 new
+
+    @Bean
+    public PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder();
+    }
+
+    @Bean
+    public AuthenticationManager authenticationManager(AuthenticationConfiguration config) throws Exception {
+        return config.getAuthenticationManager();
+    }
+
+    @Bean
+    public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+        http
+            .csrf(csrf -> csrf.disable())
+            // 👇 no server-side sessions; the token carries the identity
+            .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers("/api/auth/register", "/api/auth/login", "/api/auth/refresh").permitAll()
+                .anyRequest().authenticated()
+            )
+            // 👇 run our JWT filter before Spring's normal login filter
+            .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class);
+
+        return http.build();
+    }
+}
+
+Three changes worth understanding:
+
+addFilterBefore(...) — this is what actually turns the filter on.
+STATELESS — tells Spring "don't remember users between requests." Every request must bring its own token. That's how token-based apps work.
+The public list changed. Before, all of /api/auth/** was public. Now only register, login, refresh are public — because /me and /logout should require a token. That's the point of today.
+Step 6 — Add the three doors to the controller
+
+Open controller/AuthController.java and add the three new endpoints:
+
+java
+package com.fdp.auth.controller;
+
+import com.fdp.auth.dto.request.LoginRequest;
+import com.fdp.auth.dto.request.RefreshRequest;
+import com.fdp.auth.dto.request.RegisterRequest;
+import com.fdp.auth.dto.response.AuthResponse;
+import com.fdp.auth.dto.response.UserResponse;
+import com.fdp.auth.service.AuthService;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/api/auth")
+@RequiredArgsConstructor
+public class AuthController {
+
+    private final AuthService authService;
+
+    @PostMapping("/register")
+    public ResponseEntity<AuthResponse> register(@Valid @RequestBody RegisterRequest request) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(authService.register(request));
+    }
+
+    @PostMapping("/login")
+    public ResponseEntity<AuthResponse> login(@Valid @RequestBody LoginRequest request) {
+        return ResponseEntity.ok(authService.login(request));
+    }
+
+    // 👇 new: get a new access token
+    @PostMapping("/refresh")
+    public ResponseEntity<AuthResponse> refresh(@Valid @RequestBody RefreshRequest request) {
+        return ResponseEntity.ok(authService.refresh(request));
+    }
+
+    // 👇 new: who am I? (needs a token)
+    @GetMapping("/me")
+    public ResponseEntity<UserResponse> me(Authentication authentication) {
+        Long userId = (Long) authentication.getPrincipal();   // put there by the filter
+        return ResponseEntity.ok(authService.getCurrentUser(userId));
+    }
+
+    // 👇 new: logout (204 = success, nothing to send back)
+    @PostMapping("/logout")
+    public ResponseEntity<Void> logout(@Valid @RequestBody RefreshRequest request) {
+        authService.logout(request);
+        return ResponseEntity.noContent().build();
+    }
+}
+
+The interesting one is /me. See Authentication authentication in the parameters? Spring hands that in automatically — filled by your filter in Step 4. authentication.getPrincipal() gives back the userId the filter stored. So the user id comes from the token, never from the request body. That matters: a user can't lie about who they are.
+
+Step 7 — Run it
+
+Have running: Postgres, config server (:8888), discovery (:8761), gateway (:8080). Then:
+
+bash
+mvn -pl auth-service spring-boot:run
+Step 8 — Test the whole cycle
+
+Do these in order in Postman.
+
+8a. Login → POST http://localhost:8080/api/auth/login
+
+json
+{ "email": "bob@example.com", "password": "pizza123" }
+
+Copy both the accessToken and the refreshToken from the response.
+
+8b. /me WITHOUT a token → GET http://localhost:8080/api/auth/me
+
+Send it with no headers. You should get 401 Unauthorized. ✅ Good — protected pages are actually protected now.
+
+8c. /me WITH the token → GET http://localhost:8080/api/auth/me
+
+In Postman, go to the Headers tab and add:
+
+Key: Authorization
+Value: Bearer PASTE_YOUR_ACCESS_TOKEN_HERE
+
+(Keep the word Bearer and one space before the token.) Send → you should get 200 and Bob's profile: id, name, email, roles — and no password. ✅
+
+8d. Refresh → POST http://localhost:8080/api/auth/refresh
+
+json
+{ "refreshToken": "PASTE_YOUR_REFRESH_TOKEN_HERE" }
+
+You get 200 and a new accessToken. Paste it in jwt.io — it has the roles read fresh from the database. ✅
+
+8e. Logout → POST http://localhost:8080/api/auth/logout
+
+Add the Authorization: Bearer ... header (logout needs a token now), and body:
+
+json
+{ "refreshToken": "PASTE_YOUR_REFRESH_TOKEN_HERE" }
+
+You get 204 No Content. ✅
+
+8f. Try refresh again with the same refresh token → you should get an error, because logout deleted it. ✅ That proves logout works.
+
+If all six behaved like that, Day 12 is done — and auth-service is finished! 🎉
+
+Commit: feat(auth): refresh, me, logout + jwt filter
+
+Common problems
+/me gives 401 even with a token → the filter isn't running. Check addFilterBefore(...) is in SecurityConfig (Step 5) and that JwtAuthFilter has @Component. Also make sure the header value starts with Bearer  (capital B, one space).
+/me gives 500, "ClassCastException" → the cast (Long) authentication.getPrincipal() doesn't match what the filter stored. Make sure the filter passes userId (a Long) as the first argument to UsernamePasswordAuthenticationToken.
+/api/auth/refresh gives 401 → you removed it from the public list. It must be in permitAll() (Step 5) — a faded access token shouldn't block you from refreshing.
+"Refresh token not recognised" → either you logged out already, or you're pasting the access token instead of the refresh token. They're different strings.
+Everything 401 after this change → you probably left .anyRequest().authenticated() but removed register/login from the public list. Double-check those three paths are permitAll().
+Read errors bottom-up — last Caused by: is the real cause.

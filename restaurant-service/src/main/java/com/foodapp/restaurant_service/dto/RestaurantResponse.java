@@ -1,13 +1,13 @@
 package com.foodapp.restaurant_service.dto;
 
 import com.foodapp.restaurant_service.entities.CuisineType;
-import lombok.Getter;
-import lombok.NoArgsConstructor;
-import lombok.Setter;
+import lombok.*;
 
 @Getter
 @Setter
 @NoArgsConstructor
+@AllArgsConstructor
+@Builder
 public class RestaurantResponse {
 
 	private Long id;
@@ -16,7 +16,7 @@ public class RestaurantResponse {
 
 	private String description;
 
-	private CuisineType cuisineType;
+	private String cuisineType;
 
 	private String city;
 

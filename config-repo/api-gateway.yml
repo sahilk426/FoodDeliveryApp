@@ -15,31 +15,43 @@ spring:
 
   cloud:
     gateway:
-      # --- NEW: CORS — which outside websites may call us ---
-      globalcors:
-        cors-configurations:
-          '[/**]':
-            allowed-origins:
-              - "http://localhost:3000"     # a typical frontend dev address
-            allowed-methods:
-              - GET
-              - POST
-              - PUT
-              - PATCH
-              - DELETE
-            allowed-headers: "*"
-            allow-credentials: true
+      # Spring Cloud 2025.x moved routes/cors under server.webflux.* (was spring.cloud.gateway.*).
+      server:
+        webflux:
+          # --- CORS — which outside websites may call us ---
+          globalcors:
+            cors-configurations:
+              '[/**]':
+                allowed-origins:
+                  - "http://localhost:3000"     # a typical frontend dev address
+                allowed-methods:
+                  - GET
+                  - POST
+                  - PUT
+                  - PATCH
+                  - DELETE
+                allowed-headers: "*"
+                allow-credentials: true
 
-      routes:
-        - id: hello-route
-          uri: lb://hello-service
-          predicates:
-            - Path=/hello/**
-          filters:
-            - StripPrefix=1
-            # --- NEW: apply the rate limiter to this route ---
-            - name: RequestRateLimiter
-              args:
-                key-resolver: "#{@ipKeyResolver}"
-                redis-rate-limiter.replenishRate: 5
-                redis-rate-limiter.burstCapacity: 10
+          routes:
+            - id: hello-route
+              uri: lb://hello-service
+              predicates:
+                - Path=/hello/**
+              filters:
+                - StripPrefix=1
+                # --- apply the rate limiter to this route ---
+                - name: RequestRateLimiter
+                  args:
+                    key-resolver: "#{@ipKeyResolver}"
+                    redis-rate-limiter.replenishRate: 5
+                    redis-rate-limiter.burstCapacity: 10
+            - id: restaurant-route
+              uri: lb://restaurant-service
+              predicates:
+                - Path=/api/restaurants/**
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          secret-key: ${security.jwt.secret}

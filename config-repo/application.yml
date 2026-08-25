@@ -1,2 +1,12 @@
 demo:
   shared: "This text can be accessed by any microservices"
+
+security:
+  jwt:
+    secret: "ThisIsAReallyLongSecretKeyThatYouShouldKeepPrivate12345678"
+
+# Register with the machine IP, not the corporate hostname (which isn't DNS-resolvable
+# on this laptop). Without this, the gateway's Netty client hangs resolving the hostname.
+eureka:
+  instance:
+    prefer-ip-address: true
